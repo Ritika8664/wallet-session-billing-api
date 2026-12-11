@@ -1,5 +1,6 @@
 from decimal import Decimal
 
+from django.db import IntegrityError
 from django.urls import reverse
 from rest_framework import status
 from rest_framework.test import APITestCase
@@ -136,3 +137,35 @@ class AuthenticationAndPermissionsTests(APITestCase):
             format="json",
         )
         self.assertEqual(provider_end_resp.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Provider cannot assign provider, start, or user-end a session
+        self.client.force_authenticate(user=provider)
+        for url_name in ("session-assign-provider", "session-start", "session-user-end"):
+            resp = self.client.post(
+                reverse(url_name, kwargs={"session_id": 1}),
+                {"provider_id": provider.id},
+                format="json",
+            )
+            self.assertEqual(resp.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_duplicate_registration_and_one_wallet_per_user(self):
+        user = User.objects.create_user(
+            username="alice",
+            email="alice@example.com",
+            password="password123",
+            role=User.Role.USER,
+        )
+        dup_resp = self.client.post(
+            reverse("auth-register"),
+            {
+                "username": "alice",
+                "email": "alice2@example.com",
+                "password": "password123",
+                "role": User.Role.USER,
+            },
+            format="json",
+        )
+        self.assertEqual(dup_resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+        with self.assertRaises(IntegrityError):
+            Wallet.objects.create(user=user, balance=Decimal("10.00"))

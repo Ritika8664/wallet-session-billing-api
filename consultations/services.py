@@ -1,7 +1,7 @@
 from decimal import Decimal
 
 from django.conf import settings
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 
 from accounts.models import User
@@ -12,8 +12,11 @@ from config.exceptions import (
     ResourceNotFoundError,
 )
 from consultations.models import ConsultationSession
-from wallet.models import Wallet
-from wallet.services import deduct_from_locked_wallet, ensure_sufficient_balance_to_start
+from wallet.services import (
+    deduct_from_locked_wallet,
+    ensure_sufficient_balance_to_start,
+    lock_user_wallet,
+)
 
 ACTIVE_SESSION_STATUSES = (
     ConsultationSession.Status.UNASSIGNED,
@@ -51,10 +54,10 @@ def _assert_transition(session: ConsultationSession, target_status: str) -> None
 
 def _get_locked_session(session_id: int) -> ConsultationSession:
     """Fetch a consultation session with a row lock inside a transaction."""
-    session = ConsultationSession.objects.select_for_update().filter(pk=session_id).first()
-    if session is None:
-        raise ResourceNotFoundError(f"Consultation session {session_id} not found.")
-    return session
+    try:
+        return ConsultationSession.objects.select_for_update().get(pk=session_id)
+    except ConsultationSession.DoesNotExist as exc:
+        raise ResourceNotFoundError(f"Consultation session {session_id} not found.") from exc
 
 
 def _complete_session(
@@ -90,6 +93,9 @@ def create_session(*, user: User, per_minute_cost: Decimal | None = None) -> Con
     if user.role != User.Role.USER:
         raise DomainPermissionError("Only users with the USER role can create sessions.")
 
+    # Serialize concurrent session creation attempts per user on row-locking DBs.
+    lock_user_wallet(user)
+
     if ConsultationSession.objects.filter(
         user=user,
         status__in=ACTIVE_SESSION_STATUSES,
@@ -100,11 +106,14 @@ def create_session(*, user: User, per_minute_cost: Decimal | None = None) -> Con
     if cost <= Decimal("0.00"):
         raise BusinessRuleError("per_minute_cost must be greater than zero.")
 
-    return ConsultationSession.objects.create(
-        user=user,
-        per_minute_cost=cost,
-        status=ConsultationSession.Status.UNASSIGNED,
-    )
+    try:
+        return ConsultationSession.objects.create(
+            user=user,
+            per_minute_cost=cost,
+            status=ConsultationSession.Status.UNASSIGNED,
+        )
+    except IntegrityError as exc:
+        raise BusinessRuleError("User already has an active consultation session.") from exc
 
 
 @transaction.atomic
@@ -175,7 +184,7 @@ def start_session(
             raise BusinessRuleError("per_minute_cost must be greater than zero.")
         session.per_minute_cost = per_minute_cost
 
-    wallet, _ = Wallet.objects.select_for_update().get_or_create(user=session.user)
+    wallet = lock_user_wallet(session.user)
     ensure_sufficient_balance_to_start(wallet=wallet, per_minute_cost=session.per_minute_cost)
 
     session.status = ConsultationSession.Status.IN_PROGRESS
@@ -242,7 +251,7 @@ def bill_session(*, session_id: int, actor: User) -> dict:
             f"Session must be 'in_progress'."
         )
 
-    wallet, _ = Wallet.objects.select_for_update().get_or_create(user=session.user)
+    wallet = lock_user_wallet(session.user)
     now = timezone.now()
 
     elapsed_seconds = max(0, int((now - session.start_time).total_seconds()))

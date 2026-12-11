@@ -485,7 +485,7 @@ Authorization: Bearer <access_token>
 2. **Exact Decimal Money Math & DB Constraints:** All monetary amounts use `DecimalField` (never `float`), backed by model validators and database `CheckConstraint` guards (`wallet_balance_non_negative`, `recharge_amount_positive`, `session_per_minute_cost_positive`).
 3. **Atomic Idempotent Callbacks & Billing:** Both `process_recharge_callback` and `bill_session` run inside `transaction.atomic()` with `select_for_update()` row locking (database-level transaction locking on SQLite, row-level locking on PostgreSQL/MySQL). Recharge callbacks exit early if status is no longer `pending`, and billing tracks `billed_minutes` against `floor((now - start_time) / 60)` so the same minute can never be charged twice.
 4. **Explicit State Machine Validation:** `ALLOWED_TRANSITIONS` defines every valid lifecycle edge. Disallowed transitions raise `InvalidStateTransitionError`, mapped by `config.exceptions.custom_exception_handler` to HTTP `400 Bad Request`.
-5. **Single Active Session Rule:** A user cannot create a new session while holding an open session (`unassigned`, `assigned`, `accepted_by_provider`, or `in_progress`), preventing concurrent active sessions.
+5. **Single Active Session Rule:** A user cannot create a new session while holding an open session (`unassigned`, `assigned`, `accepted_by_provider`, or `in_progress`), enforced both via `lock_user_wallet` serialization in `create_session` and a database partial `UniqueConstraint` (`unique_active_session_per_user`).
 6. **Automatic Wallet Provisioning:** Users receive a single `OneToOneField` wallet both inside `register_user` and via a `post_save` signal in `wallet/signals.py` so even users created directly in tests always have one wallet.
 
 ---

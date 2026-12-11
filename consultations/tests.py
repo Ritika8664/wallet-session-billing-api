@@ -1,6 +1,7 @@
 from datetime import timedelta
 from decimal import Decimal
 
+from django.db import IntegrityError
 from django.urls import reverse
 from django.utils import timezone
 from rest_framework import status
@@ -352,3 +353,187 @@ class ConsultationLifecycleAndBillingTests(APITestCase):
             format="json",
         )
         self.assertEqual(forbidden_accept.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Another user cannot view Alice's session detail or see it in list
+        self.client.force_authenticate(user=self.other_user)
+        forbidden_detail = self.client.get(
+            reverse("session-detail", kwargs={"session_id": session_id}),
+        )
+        self.assertEqual(forbidden_detail.status_code, status.HTTP_403_FORBIDDEN)
+        other_list = self.client.get(reverse("session-list-create"))
+        self.assertEqual(other_list.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(other_list.data), 0)
+
+        # Assigned provider accepts, then another provider cannot end it
+        self.client.force_authenticate(user=self.provider)
+        self.client.post(
+            reverse("session-accept", kwargs={"session_id": session_id}),
+            format="json",
+        )
+        self.client.force_authenticate(user=self.user)
+        self.client.post(
+            reverse("session-start", kwargs={"session_id": session_id}),
+            format="json",
+        )
+        self.client.force_authenticate(user=self.other_provider)
+        forbidden_provider_end = self.client.post(
+            reverse("session-provider-end", kwargs={"session_id": session_id}),
+            format="json",
+        )
+        self.assertEqual(forbidden_provider_end.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_invalid_session_costs_and_cost_immutable_after_start(self):
+        self._recharge_user(self.user, "100.00")
+        self.client.force_authenticate(user=self.user)
+
+        for bad_cost in ("0.00", "-10.00", "12.345"):
+            resp = self.client.post(
+                reverse("session-list-create"),
+                {"per_minute_cost": bad_cost},
+                format="json",
+            )
+            self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+        session_id = self._prepare_accepted_session(per_minute_cost="10.00")
+        self.client.force_authenticate(user=self.user)
+        start_resp = self.client.post(
+            reverse("session-start", kwargs={"session_id": session_id}),
+            format="json",
+        )
+        self.assertEqual(start_resp.status_code, status.HTTP_200_OK)
+        original_start_time = start_resp.data["start_time"]
+
+        # Repeated start attempt (even with a new per_minute_cost) returns 400 and keeps rate
+        repeat_start = self.client.post(
+            reverse("session-start", kwargs={"session_id": session_id}),
+            {"per_minute_cost": "25.00"},
+            format="json",
+        )
+        self.assertEqual(repeat_start.status_code, status.HTTP_400_BAD_REQUEST)
+
+        session = ConsultationSession.objects.get(pk=session_id)
+        self.assertEqual(session.per_minute_cost, Decimal("10.00"))
+        self.assertEqual(session.start_time.isoformat().replace("+00:00", "Z"), original_start_time)
+
+    def test_repeated_accept_end_and_billing_after_completion_rejected(self):
+        self._recharge_user(self.user, "100.00")
+        session_id = self._prepare_accepted_session(per_minute_cost="10.00")
+
+        # Repeated accept returns 400
+        self.client.force_authenticate(user=self.provider)
+        repeat_accept = self.client.post(
+            reverse("session-accept", kwargs={"session_id": session_id}),
+            format="json",
+        )
+        self.assertEqual(repeat_accept.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Start and end session
+        self.client.force_authenticate(user=self.user)
+        self.client.post(
+            reverse("session-start", kwargs={"session_id": session_id}),
+            format="json",
+        )
+        first_end = self.client.post(
+            reverse("session-user-end", kwargs={"session_id": session_id}),
+            format="json",
+        )
+        self.assertEqual(first_end.status_code, status.HTTP_200_OK)
+
+        # Repeated end returns 400
+        repeat_end = self.client.post(
+            reverse("session-user-end", kwargs={"session_id": session_id}),
+            format="json",
+        )
+        self.assertEqual(repeat_end.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Provider end after completion returns 400
+        self.client.force_authenticate(user=self.provider)
+        provider_end_after = self.client.post(
+            reverse("session-provider-end", kwargs={"session_id": session_id}),
+            format="json",
+        )
+        self.assertEqual(provider_end_after.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Billing after completion returns 400 and does not charge wallet
+        session = ConsultationSession.objects.get(pk=session_id)
+        session.start_time = timezone.now() - timedelta(minutes=3)
+        session.save(update_fields=["start_time"])
+
+        self.client.force_authenticate(user=self.user)
+        bill_after = self.client.post(
+            reverse("session-bill", kwargs={"session_id": session_id}),
+            format="json",
+        )
+        self.assertEqual(bill_after.status_code, status.HTTP_400_BAD_REQUEST)
+        self.user.wallet.refresh_from_db()
+        self.assertEqual(self.user.wallet.balance, Decimal("100.00"))
+
+    def test_partial_minutes_and_mid_session_recharge(self):
+        self._recharge_user(self.user, "50.00")
+        session_id = self._prepare_accepted_session(per_minute_cost="10.00")
+
+        self.client.force_authenticate(user=self.user)
+        self.client.post(
+            reverse("session-start", kwargs={"session_id": session_id}),
+            format="json",
+        )
+
+        # 59 seconds elapsed -> 0 completed minutes billed
+        session = ConsultationSession.objects.get(pk=session_id)
+        session.start_time = timezone.now() - timedelta(seconds=59)
+        session.save(update_fields=["start_time"])
+
+        bill_0 = self.client.post(
+            reverse("session-bill", kwargs={"session_id": session_id}),
+            format="json",
+        )
+        self.assertEqual(bill_0.status_code, status.HTTP_200_OK)
+        self.assertEqual(bill_0.data["newly_billed_minutes"], 0)
+        self.assertEqual(Decimal(bill_0.data["wallet_balance"]), Decimal("50.00"))
+
+        # 119 seconds elapsed -> 1 completed minute billed
+        session.start_time = timezone.now() - timedelta(seconds=119)
+        session.save(update_fields=["start_time"])
+        bill_1 = self.client.post(
+            reverse("session-bill", kwargs={"session_id": session_id}),
+            format="json",
+        )
+        self.assertEqual(bill_1.status_code, status.HTTP_200_OK)
+        self.assertEqual(bill_1.data["newly_billed_minutes"], 1)
+        self.assertEqual(Decimal(bill_1.data["wallet_balance"]), Decimal("40.00"))
+
+        # User recharges mid-session (+30.00 -> 70.00 total) and 6 minutes total elapse
+        self._recharge_user(self.user, "30.00")
+        session.start_time = timezone.now() - timedelta(minutes=6, seconds=15)
+        session.save(update_fields=["start_time"])
+
+        bill_remaining = self.client.post(
+            reverse("session-bill", kwargs={"session_id": session_id}),
+            format="json",
+        )
+        self.assertEqual(bill_remaining.status_code, status.HTTP_200_OK)
+        self.assertFalse(bill_remaining.data["auto_ended"])
+        self.assertEqual(bill_remaining.data["newly_billed_minutes"], 5)
+        self.assertEqual(Decimal(bill_remaining.data["wallet_balance"]), Decimal("20.00"))
+
+        # Manual end after 6m 15s keeps billed_minutes=6 and exact wallet deduction
+        end_resp = self.client.post(
+            reverse("session-user-end", kwargs={"session_id": session_id}),
+            format="json",
+        )
+        self.assertEqual(end_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(end_resp.data["billed_minutes"], 6)
+        self.assertEqual(Decimal(end_resp.data["total_amount_charged"]), Decimal("60.00"))
+
+    def test_database_constraint_blocks_multiple_active_sessions(self):
+        ConsultationSession.objects.create(
+            user=self.user,
+            per_minute_cost=Decimal("10.00"),
+            status=ConsultationSession.Status.UNASSIGNED,
+        )
+        with self.assertRaises(IntegrityError):
+            ConsultationSession.objects.create(
+                user=self.user,
+                per_minute_cost=Decimal("10.00"),
+                status=ConsultationSession.Status.UNASSIGNED,
+            )

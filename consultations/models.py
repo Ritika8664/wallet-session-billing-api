@@ -73,6 +73,18 @@ class ConsultationSession(models.Model):
                 condition=Q(total_amount_charged__gte=Decimal("0.00")),
                 name="session_total_charged_non_negative",
             ),
+            models.UniqueConstraint(
+                fields=["user"],
+                condition=Q(
+                    status__in=[
+                        "unassigned",
+                        "assigned",
+                        "accepted_by_provider",
+                        "in_progress",
+                    ]
+                ),
+                name="unique_active_session_per_user",
+            ),
         ]
 
     def __str__(self) -> str:

@@ -57,17 +57,16 @@ class RechargeCallbackView(APIView):
         serializer = RechargeCallbackSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
-        recharge, already_processed = process_recharge_callback(
+        recharge, already_processed, wallet_balance = process_recharge_callback(
             reference=serializer.validated_data["reference"],
             callback_status=serializer.validated_data["status"],
         )
-        wallet = get_wallet_for_user(recharge.user)
 
         return Response(
             {
                 "transaction": RechargeTransactionSerializer(recharge).data,
                 "already_processed": already_processed,
-                "wallet_balance": str(wallet.balance),
+                "wallet_balance": str(wallet_balance),
             },
             status=status.HTTP_200_OK,
         )
