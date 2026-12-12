@@ -74,9 +74,9 @@ stateDiagram-v2
     unassigned --> assigned: User assigns provider
     assigned --> accepted_by_provider: Provider accepts session
     accepted_by_provider --> in_progress: User starts session (balance >= 5 x per_minute_cost)
-    in_progress --> completed: User ends session (ended_by=user)
-    in_progress --> completed: Provider ends session (ended_by=provider)
-    in_progress --> completed: Billing detects insufficient balance (ended_by=system, reason=insufficient_balance)
+    in_progress --> completed: User ends session (settles unbilled mins; ended_by=user or system if insufficient balance)
+    in_progress --> completed: Provider ends session (settles unbilled mins; ended_by=provider or system if insufficient balance)
+    in_progress --> completed: Billing detects insufficient balance for next minute (ended_by=system, reason=insufficient_balance)
     completed --> [*]
 ```
 
@@ -469,13 +469,15 @@ Authorization: Bearer <access_token>
 - **Endpoint:** `POST /api/sessions/<session_id>/end/`
 - **Role / Auth:** `USER` role (must own the session)
 - **Request Body:** `{"reason": "consultation_finished"}` *(optional)*
-- **Example Response (`200 OK`):** Returns session with `"status": "completed"`, `"ended_by": "user"`.
+- **Behavior:** Settles all completed, unbilled minutes before completing the session (partial minutes remain uncharged). If the wallet cannot cover the next minute, system termination (`ended_by="system"`, `ending_reason="insufficient_balance"`) takes precedence.
+- **Example Response (`200 OK`):** Returns session with `"status": "completed"`, `"ended_by": "user"` (or `"system"` if insufficient balance).
 
 #### 17. Provider Ends Session
 - **Endpoint:** `POST /api/sessions/<session_id>/provider-end/`
 - **Role / Auth:** `PROVIDER` role (must be the assigned provider)
 - **Request Body:** `{"reason": "completed_by_provider"}` *(optional)*
-- **Example Response (`200 OK`):** Returns session with `"status": "completed"`, `"ended_by": "provider"`.
+- **Behavior:** Settles all completed, unbilled minutes before completing the session (partial minutes remain uncharged). If the wallet cannot cover the next minute, system termination (`ended_by="system"`, `ending_reason="insufficient_balance"`) takes precedence.
+- **Example Response (`200 OK`):** Returns session with `"status": "completed"`, `"ended_by": "provider"` (or `"system"` if insufficient balance).
 
 ---
 
@@ -483,10 +485,21 @@ Authorization: Bearer <access_token>
 
 1. **Service-Layer Separation:** Business logic lives in `accounts/services.py`, `wallet/services.py`, and `consultations/services.py`, keeping DRF views thin and focused on HTTP serialization and permissions.
 2. **Exact Decimal Money Math & DB Constraints:** All monetary amounts use `DecimalField` (never `float`), backed by model validators and database `CheckConstraint` guards (`wallet_balance_non_negative`, `recharge_amount_positive`, `session_per_minute_cost_positive`).
-3. **Atomic Idempotent Callbacks & Billing:** Both `process_recharge_callback` and `bill_session` run inside `transaction.atomic()` with `select_for_update()` row locking (database-level transaction locking on SQLite, row-level locking on PostgreSQL/MySQL). Recharge callbacks exit early if status is no longer `pending`, and billing tracks `billed_minutes` against `floor((now - start_time) / 60)` so the same minute can never be charged twice.
+3. **Atomic Idempotent Callbacks & Billing:** Both `process_recharge_callback` and `bill_session` (plus manual session ending settlement) run inside `transaction.atomic()` with `select_for_update()` row locking (database-level transaction locking on SQLite, row-level locking on PostgreSQL/MySQL). Recharge callbacks exit early if status is no longer `pending`, and billing tracks `billed_minutes` against `floor((now - start_time) / 60)` so the same minute can never be charged twice. After every minute deduction, the remaining balance is checked against `per_minute_cost` and the session immediately auto-ends if the next minute cannot be covered.
 4. **Explicit State Machine Validation:** `ALLOWED_TRANSITIONS` defines every valid lifecycle edge. Disallowed transitions raise `InvalidStateTransitionError`, mapped by `config.exceptions.custom_exception_handler` to HTTP `400 Bad Request`.
 5. **Single Active Session Rule:** A user cannot create a new session while holding an open session (`unassigned`, `assigned`, `accepted_by_provider`, or `in_progress`), enforced both via `lock_user_wallet` serialization in `create_session` and a database partial `UniqueConstraint` (`unique_active_session_per_user`).
 6. **Automatic Wallet Provisioning:** Users receive a single `OneToOneField` wallet both inside `register_user` and via a `post_save` signal in `wallet/signals.py` so even users created directly in tests always have one wallet.
+
+---
+
+## Assumptions & Limitations
+
+1. **Synchronous Billing Model:** Per-minute charges are applied synchronously when `POST /api/sessions/<id>/bill/` is called or when a session is ended manually via `/end/` or `/provider-end/` (no background Celery/cron worker is included).
+2. **Whole-Minute Rounding:** Only completed 60-second minutes (`floor((now - start_time) / 60)`) are billed; partial minutes remain uncharged on both billing and manual session ending.
+3. **Minimum Start Balance & Immediate Auto-End:** Starting a session requires `wallet.balance >= 5 x per_minute_cost`. After every minute deduction, if the remaining balance is less than `per_minute_cost`, the session completes immediately with `ended_by="system"` and `ending_reason="insufficient_balance"`.
+4. **Mock Payment Webhook:** `POST /api/wallet/recharge/callback/` uses `AllowAny` for local mock testing. A production deployment must verify payment-gateway webhook signatures (e.g., HMAC) and IP/secret headers.
+5. **SQLite Concurrency vs. PostgreSQL:** Default local setup uses SQLite, where `select_for_update()` is a no-op and concurrent conflicting writes raise `database is locked` rather than queueing cleanly on row locks. True PostgreSQL row-level locking (`select_for_update()`) has not been executed against a live PostgreSQL server in this environment.
+6. **Simulated Elapsed Time in Tests:** Automated and local E2E tests simulate elapsed minutes by adjusting `ConsultationSession.start_time` rather than sleeping real wall-clock minutes.
 
 ---
 

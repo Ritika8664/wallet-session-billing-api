@@ -1,3 +1,4 @@
+from datetime import timedelta
 from decimal import Decimal
 
 from django.conf import settings
@@ -193,6 +194,89 @@ def start_session(
     return session
 
 
+def _settle_in_progress_session(
+    *,
+    session: ConsultationSession,
+    now,
+) -> dict:
+    """
+    Settle all completed unbilled minutes on a locked in-progress session.
+
+    Checks after every deduction (and if already below per-minute cost) whether
+    the remaining wallet balance can cover the next minute. If not, immediately
+    completes the session with ended_by='system' and ending_reason='insufficient_balance'.
+    """
+    wallet = lock_user_wallet(session.user)
+    elapsed_completed_minutes = (
+        max(0, (now - session.start_time) // timedelta(minutes=1))
+        if session.start_time is not None
+        else 0
+    )
+    unbilled_minutes = max(0, elapsed_completed_minutes - session.billed_minutes)
+
+    newly_billed_minutes = 0
+    amount_charged_now = Decimal("0.00")
+    auto_ended = False
+
+    if wallet.balance < session.per_minute_cost:
+        _complete_session(
+            session=session,
+            ended_by=ConsultationSession.EndedBy.SYSTEM,
+            ending_reason="insufficient_balance",
+            end_time=now,
+        )
+        auto_ended = True
+    else:
+        for _ in range(unbilled_minutes):
+            deduct_from_locked_wallet(wallet=wallet, amount=session.per_minute_cost)
+            session.billed_minutes += 1
+            session.total_amount_charged += session.per_minute_cost
+            newly_billed_minutes += 1
+            amount_charged_now += session.per_minute_cost
+
+            if wallet.balance < session.per_minute_cost:
+                _complete_session(
+                    session=session,
+                    ended_by=ConsultationSession.EndedBy.SYSTEM,
+                    ending_reason="insufficient_balance",
+                    end_time=now,
+                )
+                auto_ended = True
+                break
+
+    if newly_billed_minutes > 0 and not auto_ended:
+        session.save(update_fields=["billed_minutes", "total_amount_charged", "updated_at"])
+
+    return {
+        "session": session,
+        "newly_billed_minutes": newly_billed_minutes,
+        "amount_charged_now": amount_charged_now,
+        "auto_ended": auto_ended,
+        "wallet_balance": wallet.balance,
+    }
+
+
+def _end_session_manually(
+    *,
+    session: ConsultationSession,
+    ended_by: str,
+    ending_reason: str,
+) -> ConsultationSession:
+    """Settle completed unbilled minutes before manually completing an in-progress session."""
+    _assert_transition(session, ConsultationSession.Status.COMPLETED)
+    now = timezone.now()
+    settlement = _settle_in_progress_session(session=session, now=now)
+    if settlement["auto_ended"]:
+        return settlement["session"]
+
+    return _complete_session(
+        session=session,
+        ended_by=ended_by,
+        ending_reason=ending_reason,
+        end_time=now,
+    )
+
+
 @transaction.atomic
 def end_session_by_user(
     *, session_id: int, actor: User, reason: str | None = None
@@ -204,7 +288,7 @@ def end_session_by_user(
         raise DomainPermissionError("Only the session owner can end this session.")
 
     ending_reason = (reason or "").strip() or "ended_by_user"
-    return _complete_session(
+    return _end_session_manually(
         session=session,
         ended_by=ConsultationSession.EndedBy.USER,
         ending_reason=ending_reason,
@@ -222,7 +306,7 @@ def end_session_by_provider(
         raise DomainPermissionError("Only the assigned provider can end this session.")
 
     ending_reason = (reason or "").strip() or "ended_by_provider"
-    return _complete_session(
+    return _end_session_manually(
         session=session,
         ended_by=ConsultationSession.EndedBy.PROVIDER,
         ending_reason=ending_reason,
@@ -236,9 +320,9 @@ def bill_session(*, session_id: int, actor: User) -> dict:
 
     - Charges once per completed 60-second minute since start_time.
     - Never charges the same minute twice.
-    - If wallet cannot cover the next completed minute, stops billing,
-      keeps wallet non-negative, and completes the session with
-      ended_by='system' and ending_reason='insufficient_balance'.
+    - After every deduction, checks if the wallet can cover the next minute; if not,
+      immediately completes the session with ended_by='system' and
+      ending_reason='insufficient_balance'.
     """
     session = _get_locked_session(session_id)
 
@@ -251,44 +335,7 @@ def bill_session(*, session_id: int, actor: User) -> dict:
             f"Session must be 'in_progress'."
         )
 
-    wallet = lock_user_wallet(session.user)
-    now = timezone.now()
-
-    elapsed_seconds = max(0, int((now - session.start_time).total_seconds()))
-    elapsed_completed_minutes = elapsed_seconds // 60
-    unbilled_minutes = max(0, elapsed_completed_minutes - session.billed_minutes)
-
-    newly_billed_minutes = 0
-    amount_charged_now = Decimal("0.00")
-    auto_ended = False
-
-    for _ in range(unbilled_minutes):
-        if wallet.balance < session.per_minute_cost:
-            _complete_session(
-                session=session,
-                ended_by=ConsultationSession.EndedBy.SYSTEM,
-                ending_reason="insufficient_balance",
-                end_time=now,
-            )
-            auto_ended = True
-            break
-
-        deduct_from_locked_wallet(wallet=wallet, amount=session.per_minute_cost)
-        session.billed_minutes += 1
-        session.total_amount_charged += session.per_minute_cost
-        newly_billed_minutes += 1
-        amount_charged_now += session.per_minute_cost
-
-    if newly_billed_minutes > 0 and not auto_ended:
-        session.save(update_fields=["billed_minutes", "total_amount_charged", "updated_at"])
-
-    return {
-        "session": session,
-        "newly_billed_minutes": newly_billed_minutes,
-        "amount_charged_now": amount_charged_now,
-        "auto_ended": auto_ended,
-        "wallet_balance": wallet.balance,
-    }
+    return _settle_in_progress_session(session=session, now=timezone.now())
 
 
 def get_session_for_participant(*, session_id: int, actor: User) -> ConsultationSession:

@@ -1,5 +1,6 @@
 from datetime import timedelta
 from decimal import Decimal
+from unittest.mock import patch
 
 from django.db import IntegrityError
 from django.urls import reverse
@@ -537,3 +538,346 @@ class ConsultationLifecycleAndBillingTests(APITestCase):
                 per_minute_cost=Decimal("10.00"),
                 status=ConsultationSession.Status.UNASSIGNED,
             )
+
+    def test_user_end_settles_three_unbilled_completed_minutes_without_partial(self):
+        """Scenario A: User ends after 3m45s without prior billing -> charges exactly 3 minutes."""
+        self._recharge_user(self.user, "100.00")
+        session_id = self._prepare_accepted_session(per_minute_cost="10.00")
+
+        self.client.force_authenticate(user=self.user)
+        start_resp = self.client.post(
+            reverse("session-start", kwargs={"session_id": session_id}),
+            format="json",
+        )
+        self.assertEqual(start_resp.status_code, status.HTTP_200_OK)
+
+        session = ConsultationSession.objects.get(pk=session_id)
+        session.start_time = timezone.now() - timedelta(minutes=3, seconds=45)
+        session.save(update_fields=["start_time"])
+
+        end_resp = self.client.post(
+            reverse("session-user-end", kwargs={"session_id": session_id}),
+            {"reason": "user_finished_early"},
+            format="json",
+        )
+        self.assertEqual(end_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(end_resp.data["status"], ConsultationSession.Status.COMPLETED)
+        self.assertEqual(end_resp.data["ended_by"], ConsultationSession.EndedBy.USER)
+        self.assertEqual(end_resp.data["ending_reason"], "user_finished_early")
+        self.assertEqual(end_resp.data["billed_minutes"], 3)
+        self.assertEqual(Decimal(end_resp.data["total_amount_charged"]), Decimal("30.00"))
+        self.assertIsNotNone(end_resp.data["end_time"])
+
+        session.refresh_from_db()
+        self.assertEqual(session.status, ConsultationSession.Status.COMPLETED)
+        self.assertEqual(session.billed_minutes, 3)
+        self.assertEqual(session.total_amount_charged, Decimal("30.00"))
+        self.assertEqual(session.ended_by, ConsultationSession.EndedBy.USER)
+        self.assertEqual(session.ending_reason, "user_finished_early")
+        self.assertIsNotNone(session.end_time)
+
+        self.user.wallet.refresh_from_db()
+        self.assertEqual(self.user.wallet.balance, Decimal("70.00"))
+
+    def test_provider_end_settles_two_unbilled_completed_minutes_without_partial(self):
+        """Scenario B: Provider ends after 2m50s without prior billing -> charges exactly 2 minutes."""
+        self._recharge_user(self.user, "100.00")
+        session_id = self._prepare_accepted_session(per_minute_cost="10.00")
+
+        self.client.force_authenticate(user=self.user)
+        start_resp = self.client.post(
+            reverse("session-start", kwargs={"session_id": session_id}),
+            format="json",
+        )
+        self.assertEqual(start_resp.status_code, status.HTTP_200_OK)
+
+        session = ConsultationSession.objects.get(pk=session_id)
+        session.start_time = timezone.now() - timedelta(minutes=2, seconds=50)
+        session.save(update_fields=["start_time"])
+
+        self.client.force_authenticate(user=self.provider)
+        end_resp = self.client.post(
+            reverse("session-provider-end", kwargs={"session_id": session_id}),
+            {"reason": "provider_completed"},
+            format="json",
+        )
+        self.assertEqual(end_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(end_resp.data["status"], ConsultationSession.Status.COMPLETED)
+        self.assertEqual(end_resp.data["ended_by"], ConsultationSession.EndedBy.PROVIDER)
+        self.assertEqual(end_resp.data["ending_reason"], "provider_completed")
+        self.assertEqual(end_resp.data["billed_minutes"], 2)
+        self.assertEqual(Decimal(end_resp.data["total_amount_charged"]), Decimal("20.00"))
+        self.assertIsNotNone(end_resp.data["end_time"])
+
+        session.refresh_from_db()
+        self.assertEqual(session.status, ConsultationSession.Status.COMPLETED)
+        self.assertEqual(session.billed_minutes, 2)
+        self.assertEqual(session.total_amount_charged, Decimal("20.00"))
+        self.assertEqual(session.ended_by, ConsultationSession.EndedBy.PROVIDER)
+        self.assertEqual(session.ending_reason, "provider_completed")
+        self.assertIsNotNone(session.end_time)
+
+        self.user.wallet.refresh_from_db()
+        self.assertEqual(self.user.wallet.balance, Decimal("80.00"))
+
+    def test_repeated_billing_and_ending_never_creates_duplicate_charges(self):
+        """Billing 2 mins, billing again, then ending at 3m25s charges 3 mins total once."""
+        self._recharge_user(self.user, "100.00")
+        session_id = self._prepare_accepted_session(per_minute_cost="10.00")
+
+        self.client.force_authenticate(user=self.user)
+        self.client.post(
+            reverse("session-start", kwargs={"session_id": session_id}),
+            format="json",
+        )
+
+        session = ConsultationSession.objects.get(pk=session_id)
+        session.start_time = timezone.now() - timedelta(minutes=2, seconds=10)
+        session.save(update_fields=["start_time"])
+
+        bill_1 = self.client.post(
+            reverse("session-bill", kwargs={"session_id": session_id}),
+            format="json",
+        )
+        self.assertEqual(bill_1.status_code, status.HTTP_200_OK)
+        self.assertEqual(bill_1.data["newly_billed_minutes"], 2)
+        self.assertEqual(Decimal(bill_1.data["wallet_balance"]), Decimal("80.00"))
+
+        bill_repeat = self.client.post(
+            reverse("session-bill", kwargs={"session_id": session_id}),
+            format="json",
+        )
+        self.assertEqual(bill_repeat.status_code, status.HTTP_200_OK)
+        self.assertEqual(bill_repeat.data["newly_billed_minutes"], 0)
+        self.assertEqual(Decimal(bill_repeat.data["wallet_balance"]), Decimal("80.00"))
+
+        # Advance to 3m25s and end manually -> only the 1 remaining unbilled minute is charged
+        session.start_time = timezone.now() - timedelta(minutes=3, seconds=25)
+        session.save(update_fields=["start_time"])
+
+        end_resp = self.client.post(
+            reverse("session-user-end", kwargs={"session_id": session_id}),
+            format="json",
+        )
+        self.assertEqual(end_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(end_resp.data["billed_minutes"], 3)
+        self.assertEqual(Decimal(end_resp.data["total_amount_charged"]), Decimal("30.00"))
+        self.assertEqual(end_resp.data["ended_by"], ConsultationSession.EndedBy.USER)
+        self.assertEqual(end_resp.data["ending_reason"], "ended_by_user")
+        self.assertIsNotNone(end_resp.data["end_time"])
+
+        # Subsequent end or bill attempts are rejected with no extra charge
+        repeat_end = self.client.post(
+            reverse("session-user-end", kwargs={"session_id": session_id}),
+            format="json",
+        )
+        self.assertEqual(repeat_end.status_code, status.HTTP_400_BAD_REQUEST)
+
+        repeat_bill = self.client.post(
+            reverse("session-bill", kwargs={"session_id": session_id}),
+            format="json",
+        )
+        self.assertEqual(repeat_bill.status_code, status.HTTP_400_BAD_REQUEST)
+
+        self.user.wallet.refresh_from_db()
+        self.assertEqual(self.user.wallet.balance, Decimal("70.00"))
+
+    def test_immediate_insufficient_balance_auto_ends_after_fifth_minute(self):
+        """Scenario C: Wallet 55, cost 10 -> after 5 completed mins, balance is 5 < 10 so auto-ends immediately."""
+        self._recharge_user(self.user, "55.00")
+        session_id = self._prepare_accepted_session(per_minute_cost="10.00")
+
+        self.client.force_authenticate(user=self.user)
+        self.client.post(
+            reverse("session-start", kwargs={"session_id": session_id}),
+            format="json",
+        )
+
+        # Exactly 5 completed minutes (not 6)
+        session = ConsultationSession.objects.get(pk=session_id)
+        session.start_time = timezone.now() - timedelta(minutes=5)
+        session.save(update_fields=["start_time"])
+
+        bill_resp = self.client.post(
+            reverse("session-bill", kwargs={"session_id": session_id}),
+            format="json",
+        )
+        self.assertEqual(bill_resp.status_code, status.HTTP_200_OK)
+        self.assertTrue(bill_resp.data["auto_ended"])
+        self.assertEqual(bill_resp.data["newly_billed_minutes"], 5)
+        self.assertEqual(Decimal(bill_resp.data["amount_charged_now"]), Decimal("50.00"))
+        self.assertEqual(Decimal(bill_resp.data["wallet_balance"]), Decimal("5.00"))
+
+        session.refresh_from_db()
+        self.assertEqual(session.status, ConsultationSession.Status.COMPLETED)
+        self.assertEqual(session.ended_by, ConsultationSession.EndedBy.SYSTEM)
+        self.assertEqual(session.ending_reason, "insufficient_balance")
+        self.assertEqual(session.billed_minutes, 5)
+        self.assertEqual(session.total_amount_charged, Decimal("50.00"))
+        self.assertIsNotNone(session.end_time)
+
+        self.user.wallet.refresh_from_db()
+        self.assertEqual(self.user.wallet.balance, Decimal("5.00"))
+
+    def test_manual_end_insufficient_balance_precedence_for_user_and_provider(self):
+        """If wallet cannot cover next minute during manual end, system termination takes precedence."""
+        # Case 1: User ends at 5m10s with 55.00 balance (10.00/min)
+        self._recharge_user(self.user, "55.00")
+        session_id = self._prepare_accepted_session(per_minute_cost="10.00")
+
+        self.client.force_authenticate(user=self.user)
+        self.client.post(
+            reverse("session-start", kwargs={"session_id": session_id}),
+            format="json",
+        )
+        session = ConsultationSession.objects.get(pk=session_id)
+        session.start_time = timezone.now() - timedelta(minutes=5, seconds=10)
+        session.save(update_fields=["start_time"])
+
+        end_resp = self.client.post(
+            reverse("session-user-end", kwargs={"session_id": session_id}),
+            {"reason": "user_tried_to_end"},
+            format="json",
+        )
+        self.assertEqual(end_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(end_resp.data["status"], ConsultationSession.Status.COMPLETED)
+        self.assertEqual(end_resp.data["ended_by"], ConsultationSession.EndedBy.SYSTEM)
+        self.assertEqual(end_resp.data["ending_reason"], "insufficient_balance")
+        self.assertEqual(end_resp.data["billed_minutes"], 5)
+        self.assertEqual(Decimal(end_resp.data["total_amount_charged"]), Decimal("50.00"))
+        self.assertIsNotNone(end_resp.data["end_time"])
+
+        self.user.wallet.refresh_from_db()
+        self.assertEqual(self.user.wallet.balance, Decimal("5.00"))
+
+        # Case 2: Provider ends at 5m05s with 50.00 balance (exact depletion to 0.00)
+        self._recharge_user(self.other_user, "50.00")
+        self.client.force_authenticate(user=self.other_user)
+        s2_resp = self.client.post(
+            reverse("session-list-create"),
+            {"per_minute_cost": "10.00"},
+            format="json",
+        )
+        s2_id = s2_resp.data["id"]
+        self.client.post(
+            reverse("session-assign-provider", kwargs={"session_id": s2_id}),
+            {"provider_id": self.provider.id},
+            format="json",
+        )
+        self.client.force_authenticate(user=self.provider)
+        self.client.post(
+            reverse("session-accept", kwargs={"session_id": s2_id}),
+            format="json",
+        )
+        self.client.force_authenticate(user=self.other_user)
+        self.client.post(
+            reverse("session-start", kwargs={"session_id": s2_id}),
+            format="json",
+        )
+        s2 = ConsultationSession.objects.get(pk=s2_id)
+        s2.start_time = timezone.now() - timedelta(minutes=5, seconds=5)
+        s2.save(update_fields=["start_time"])
+
+        self.client.force_authenticate(user=self.provider)
+        pend_resp = self.client.post(
+            reverse("session-provider-end", kwargs={"session_id": s2_id}),
+            {"reason": "provider_tried_to_end"},
+            format="json",
+        )
+        self.assertEqual(pend_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(pend_resp.data["status"], ConsultationSession.Status.COMPLETED)
+        self.assertEqual(pend_resp.data["ended_by"], ConsultationSession.EndedBy.SYSTEM)
+        self.assertEqual(pend_resp.data["ending_reason"], "insufficient_balance")
+        self.assertEqual(pend_resp.data["billed_minutes"], 5)
+        self.assertEqual(Decimal(pend_resp.data["total_amount_charged"]), Decimal("50.00"))
+        self.assertIsNotNone(pend_resp.data["end_time"])
+
+        self.other_user.wallet.refresh_from_db()
+        self.assertEqual(self.other_user.wallet.balance, Decimal("0.00"))
+
+    def test_partial_minutes_only_remain_uncharged_on_manual_end(self):
+        """Ending after 0m45s or 1m30s leaves partial seconds uncharged."""
+        self._recharge_user(self.user, "100.00")
+        session_id = self._prepare_accepted_session(per_minute_cost="10.00")
+
+        self.client.force_authenticate(user=self.user)
+        self.client.post(
+            reverse("session-start", kwargs={"session_id": session_id}),
+            format="json",
+        )
+
+        session = ConsultationSession.objects.get(pk=session_id)
+        session.start_time = timezone.now() - timedelta(seconds=45)
+        session.save(update_fields=["start_time"])
+
+        end_resp = self.client.post(
+            reverse("session-user-end", kwargs={"session_id": session_id}),
+            format="json",
+        )
+        self.assertEqual(end_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(end_resp.data["billed_minutes"], 0)
+        self.assertEqual(Decimal(end_resp.data["total_amount_charged"]), Decimal("0.00"))
+        self.assertEqual(end_resp.data["ended_by"], ConsultationSession.EndedBy.USER)
+        self.user.wallet.refresh_from_db()
+        self.assertEqual(self.user.wallet.balance, Decimal("100.00"))
+
+    def test_nonexistent_session_and_invalid_payloads_return_expected_errors(self):
+        self.client.force_authenticate(user=self.user)
+
+        missing_detail = self.client.get(reverse("session-detail", kwargs={"session_id": 99999}))
+        self.assertEqual(missing_detail.status_code, status.HTTP_404_NOT_FOUND)
+
+        missing_bill = self.client.post(reverse("session-bill", kwargs={"session_id": 99999}), format="json")
+        self.assertEqual(missing_bill.status_code, status.HTTP_404_NOT_FOUND)
+
+        missing_end = self.client.post(reverse("session-user-end", kwargs={"session_id": 99999}), format="json")
+        self.assertEqual(missing_end.status_code, status.HTTP_404_NOT_FOUND)
+
+        # Create session and test invalid assign payload
+        create_resp = self.client.post(
+            reverse("session-list-create"),
+            {"per_minute_cost": "10.00"},
+            format="json",
+        )
+        sid = create_resp.data["id"]
+
+        bad_assign_empty = self.client.post(
+            reverse("session-assign-provider", kwargs={"session_id": sid}),
+            {},
+            format="json",
+        )
+        self.assertEqual(bad_assign_empty.status_code, status.HTTP_400_BAD_REQUEST)
+
+        bad_assign_missing = self.client.post(
+            reverse("session-assign-provider", kwargs={"session_id": sid}),
+            {"provider_id": 99999},
+            format="json",
+        )
+        self.assertEqual(bad_assign_missing.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_transaction_rollback_on_failure_preserves_wallet_and_session(self):
+        """Atomic transaction rolls back wallet deduction if saving session fails mid-billing."""
+        self._recharge_user(self.user, "100.00")
+        session_id = self._prepare_accepted_session(per_minute_cost="10.00")
+
+        self.client.force_authenticate(user=self.user)
+        self.client.post(
+            reverse("session-start", kwargs={"session_id": session_id}),
+            format="json",
+        )
+        session = ConsultationSession.objects.get(pk=session_id)
+        session.start_time = timezone.now() - timedelta(minutes=2, seconds=5)
+        session.save(update_fields=["start_time"])
+
+        with patch.object(ConsultationSession, "save", side_effect=RuntimeError("simulated DB failure")):
+            with self.assertRaises(RuntimeError):
+                from consultations.services import bill_session
+
+                bill_session(session_id=session_id, actor=self.user)
+
+        self.user.wallet.refresh_from_db()
+        session.refresh_from_db()
+        self.assertEqual(self.user.wallet.balance, Decimal("100.00"))
+        self.assertEqual(session.billed_minutes, 0)
+        self.assertEqual(session.total_amount_charged, Decimal("0.00"))
+        self.assertEqual(session.status, ConsultationSession.Status.IN_PROGRESS)
